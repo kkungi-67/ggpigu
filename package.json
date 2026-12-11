@@ -1,0 +1,14 @@
+{
+  "name": "kkung-dodgeball-online",
+  "version": "1.1.0",
+  "private": true,
+  "description": "꿍의 3D 피구 온라인 게임 서버 (계정 로그인 지원)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "pg": "^8.16.3",
+    "ws": "^8.18.0"
+  }
+}
