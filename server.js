@@ -12,48 +12,62 @@ const ROOT = __dirname;
 const rooms = new Map();
 let nextId = 1;
 
-// ---------- 계정 데이터베이스 (PostgreSQL) ----------
-// Render의 환경 변수 DATABASE_URL에 PostgreSQL 연결 주소를 넣으면 켜진다.
-// 비밀번호는 scrypt로 해시하여 저장하고, 로그인 쿠키는 HttpOnly로 보호한다.
-const databaseConfigured = Boolean(process.env.DATABASE_URL);
-let pool = null;
+// ---------- 계정 데이터베이스 (Cloudflare D1) ----------
+const databaseConfigured = Boolean(
+  process.env.CLOUDFLARE_ACCOUNT_ID &&
+  process.env.CLOUDFLARE_DATABASE_ID &&
+  process.env.CLOUDFLARE_API_TOKEN
+);
 let dbReady = false;
 let dbInitPromise = Promise.resolve(false);
 const scryptAsync = promisify(crypto.scrypt);
 const rateBuckets = new Map();
 
-if (databaseConfigured) {
-  const { Pool } = require('pg');
-  pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false },
-    max: 5,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000
+async function d1(sql, params = []) {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/d1/database/${process.env.CLOUDFLARE_DATABASE_ID}/query`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${process.env.CLOUDFLARE_API_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ sql, params })
   });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || !payload.success) {
+    const detail = Array.isArray(payload.errors) ? payload.errors.map(e => e.message).join('; ') : '';
+    throw new Error(detail || `Cloudflare D1 요청 실패 (${response.status})`);
+  }
+  return Array.isArray(payload.result) ? payload.result[0] : null;
+}
 
+if (databaseConfigured) {
   dbInitPromise = (async () => {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS game_users (
-        id BIGSERIAL PRIMARY KEY,
-        username VARCHAR(16) NOT NULL UNIQUE,
-        nickname VARCHAR(10) NOT NULL,
-        password_salt TEXT NOT NULL,
-        password_hash TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE TABLE IF NOT EXISTS game_sessions (
-        token_hash CHAR(64) PRIMARY KEY,
-        user_id BIGINT NOT NULL REFERENCES game_users(id) ON DELETE CASCADE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        expires_at TIMESTAMPTZ NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS game_sessions_user_id_idx ON game_sessions(user_id);
-      CREATE INDEX IF NOT EXISTS game_sessions_expires_at_idx ON game_sessions(expires_at);
-      DELETE FROM game_sessions WHERE expires_at <= NOW();
-    `);
+    await d1(`CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`);
+    const info = await d1('PRAGMA table_info(users)');
+    const columns = new Set((info?.results || []).map(row => row.name));
+    if (!columns.has('nickname')) {
+      await d1("ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''");
+    }
+    if (!columns.has('password_salt')) {
+      await d1("ALTER TABLE users ADD COLUMN password_salt TEXT NOT NULL DEFAULT ''");
+    }
+    await d1(`CREATE TABLE IF NOT EXISTS game_sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      expires_at INTEGER NOT NULL
+    )`);
+    await d1('CREATE INDEX IF NOT EXISTS game_sessions_user_id_idx ON game_sessions(user_id)');
+    await d1('CREATE INDEX IF NOT EXISTS game_sessions_expires_at_idx ON game_sessions(expires_at)');
+    await d1('DELETE FROM game_sessions WHERE expires_at <= ?', [Math.floor(Date.now() / 1000)]);
     dbReady = true;
-    console.log('Account database ready');
+    console.log('Cloudflare D1 account database ready');
     return true;
   })().catch(err => {
     dbReady = false;
@@ -151,10 +165,10 @@ async function passwordMatches(password, salt, expectedHex) {
 async function createLoginSession(req, res, userRow) {
   const token = crypto.randomBytes(32).toString('base64url');
   const tokenDigest = sessionHash(token);
-  await pool.query(
-    `INSERT INTO game_sessions (token_hash, user_id, expires_at)
-     VALUES ($1, $2, NOW() + INTERVAL '30 days')`,
-    [tokenDigest, userRow.id]
+  const expiresAt = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
+  await d1(
+    'INSERT INTO game_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)',
+    [tokenDigest, userRow.id, expiresAt]
   );
   json(res, 200, { ok: true, user: publicUser(userRow) }, { 'Set-Cookie': sessionCookie(req, token) });
 }
@@ -172,21 +186,21 @@ async function handleApi(req, res, pathname) {
     if (!dbReady) return json(res, 503, { error: '계정 데이터베이스에 연결할 수 없어. 잠시 후 다시 시도해 줘.' });
     const token = parseCookies(req).sid;
     if (!token || !/^[A-Za-z0-9_-]{30,80}$/.test(token)) return json(res, 200, { user: null });
-    const result = await pool.query(
+    const result = await d1(
       `SELECT u.username, u.nickname
-       FROM game_sessions s JOIN game_users u ON u.id = s.user_id
-       WHERE s.token_hash = $1 AND s.expires_at > NOW() LIMIT 1`,
-      [sessionHash(token)]
+       FROM game_sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND s.expires_at > ? LIMIT 1`,
+      [sessionHash(token), Math.floor(Date.now() / 1000)]
     );
-    if (!result.rowCount) return json(res, 200, { user: null }, { 'Set-Cookie': clearSessionCookie(req) });
-    return json(res, 200, { user: publicUser(result.rows[0]) });
+    if (!result?.results?.length) return json(res, 200, { user: null }, { 'Set-Cookie': clearSessionCookie(req) });
+    return json(res, 200, { user: publicUser(result.results[0]) });
   }
 
   if (pathname === '/api/logout' && req.method === 'POST') {
     if (databaseConfigured && dbReady) {
       const token = parseCookies(req).sid;
       if (token && /^[A-Za-z0-9_-]{30,80}$/.test(token)) {
-        await pool.query('DELETE FROM game_sessions WHERE token_hash = $1', [sessionHash(token)]);
+        await d1('DELETE FROM game_sessions WHERE token_hash = ?', [sessionHash(token)]);
       }
     }
     return json(res, 200, { ok: true }, { 'Set-Cookie': clearSessionCookie(req) });
@@ -201,7 +215,6 @@ async function handleApi(req, res, pathname) {
       return json(res, 429, { error: '시도 횟수가 많아. 15분 뒤에 다시 해 줘.' });
     }
 
-    // 브라우저에서 보낸 동일 사이트 요청만 허용한다.
     const origin = req.headers.origin;
     if (origin) {
       try {
@@ -222,35 +235,35 @@ async function handleApi(req, res, pathname) {
 
     if (action === 'register') {
       const nickname = typeof body.nickname === 'string'
-        ? body.nickname.replace(/[\u0000-\u001f<>]/g, '').trim()
+        ? body.nickname.replace(/[\\u0000-\\u001f<>]/g, '').trim()
         : '';
       if (nickname.length < 2 || nickname.length > 10) {
         return json(res, 400, { error: '게임 닉네임은 2~10자로 정해 줘.' });
       }
       const { salt, hash } = await makePasswordHash(password);
       try {
-        const result = await pool.query(
-          `INSERT INTO game_users (username, nickname, password_salt, password_hash)
-           VALUES ($1, $2, $3, $4)
-           RETURNING id, username, nickname`,
+        const inserted = await d1(
+          'INSERT INTO users (username, nickname, password_salt, password_hash) VALUES (?, ?, ?, ?) RETURNING id, username, nickname',
           [username, nickname, salt, hash]
         );
-        return await createLoginSession(req, res, result.rows[0]);
+        const userRow = inserted?.results?.[0];
+        if (!userRow) throw new Error('회원가입 결과를 확인할 수 없어.');
+        return await createLoginSession(req, res, userRow);
       } catch (err) {
-        if (err.code === '23505') return json(res, 409, { error: '이미 사용 중인 아이디야. 다른 아이디를 골라 줘.' });
+        if (/unique|constraint/i.test(err.message)) return json(res, 409, { error: '이미 사용 중인 아이디야. 다른 아이디를 골라 줘.' });
         throw err;
       }
     }
 
-    const result = await pool.query(
-      `SELECT id, username, nickname, password_salt, password_hash
-       FROM game_users WHERE username = $1 LIMIT 1`,
+    const result = await d1(
+      'SELECT id, username, nickname, password_salt, password_hash FROM users WHERE username = ? LIMIT 1',
       [username]
     );
-    if (!result.rowCount || !(await passwordMatches(password, result.rows[0].password_salt, result.rows[0].password_hash))) {
+    const userRow = result?.results?.[0];
+    if (!userRow || !(await passwordMatches(password, userRow.password_salt, userRow.password_hash))) {
       return json(res, 401, { error: '아이디 또는 비밀번호가 맞지 않아.' });
     }
-    return await createLoginSession(req, res, result.rows[0]);
+    return await createLoginSession(req, res, userRow);
   }
 
   return json(res, 404, { error: '요청한 주소를 찾을 수 없어.' });
