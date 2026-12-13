@@ -235,7 +235,7 @@ async function handleApi(req, res, pathname) {
 
     if (action === 'register') {
       const nickname = typeof body.nickname === 'string'
-        ? body.nickname.replace(/[\\u0000-\\u001f<>]/g, '').trim()
+        ? Array.from(body.nickname).filter(ch => ch.charCodeAt(0) > 31 && ch !== '<' && ch !== '>').join('').trim()
         : '';
       if (nickname.length < 2 || nickname.length > 10) {
         return json(res, 400, { error: '게임 닉네임은 2~10자로 정해 줘.' });
